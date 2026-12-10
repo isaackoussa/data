@@ -297,6 +297,9 @@
           <option value="valeur">Valeur échangée (FCFA)</option>
           <option value="coupon_couru">Coupon couru</option>
           <option value="nominal">Valeur nominale restante</option>
+          <option value="rendement_total">Rendement total (%) : cours + coupons + remboursements</option>
+          <option value="rendement_log">Rendement total logarithmique</option>
+          <option value="variation_cours">Variation du cours seul (%)</option>
         </select></div>
         <div><label for="obFreq">Fréquence</label><select id="obFreq">
           <option value="day">Journalière (chaque séance)</option>
@@ -430,6 +433,10 @@ GROUP BY ticker, mois ORDER BY ticker, mois</textarea>
             la période, le volume et la valeur sont additionnés, et <code>jours_echange</code> compte les séances avec échange.</li>
           <li>« Afficher » montre un graphique et un aperçu ; « Excel » ou « CSV » télécharge le fichier.</li>
         </ol>
+        <p><b>Rendement total</b> : (cours de référence + coupon couru + coupon versé + capital remboursé) ÷ (cours de référence + coupon
+          couru de la séance précédente) − 1. Il compte donc ce que rapporte vraiment l'obligation, pas seulement la variation du cours
+          (aussi disponible seule). En hebdomadaire et mensuel, les rendements quotidiens sont composés sur la période. Les coupons sont nets
+          d'impôt, tels qu'annoncés dans le bulletin.</p>
         <p>Les obligations s'échangent peu : la plupart des jours, elles sont « NC » (non cotées). Le <b>cours de référence</b> est alors le
           dernier cours connu. Coche « seulement les jours où l'obligation a été échangée » pour ne garder que les vrais échanges.</p></details>
       <details><summary>📚 Classeur Excel : plusieurs panels dans un seul fichier</summary>
@@ -1232,7 +1239,8 @@ const OB_DIR = "data/obligations/";
 let OB_INDEX = null, OB_COLS = [], obReady = false;
 const obYears = new Map();            // année -> lignes
 const obSel = new Set();
-const OB_VAR_LABELS = { cours_reference: "cours de reference", cours: "cours du jour", volume: "volume", valeur: "valeur echangee",
+const OB_VAR_LABELS = { rendement_total: "rendement total pct", rendement_log: "rendement total log", variation_cours: "variation cours pct",
+                        cours_reference: "cours de reference", cours: "cours du jour", volume: "volume", valeur: "valeur echangee",
                         coupon_couru: "coupon couru", nominal: "valeur nominale" };
 const OB_STATUT = { T: "échangée", NC: "non cotée (pas d'échange)", SP: "suspendue" };
 
@@ -1331,6 +1339,32 @@ function isoWeek(d) {
  * cours du jour = dernier cours échangé de la période (vide sans échange) ;
  * volume et valeur = sommes ; jours_echange / jours_seance = nombres de séances.
  */
+/**
+ * Rendements de chaque obligation d'une séance à la précédente (dans l'ordre des dates) :
+ * valeur d'un titre = cours de référence + coupon couru ;
+ * coupon versé = coupon net annoncé la veille, quand le coupon couru retombe (détachement) ;
+ * capital remboursé = baisse de la valeur nominale restante (amortissement).
+ * rendement_total = (valeur + coupon versé + capital remboursé) / valeur précédente − 1, en % ;
+ * rendement_log = ln(1 + rendement_total) ; variation_cours = cours de référence / précédent − 1, en %.
+ */
+function obWithReturns(rows) {
+  const prev = new Map();
+  return [...rows].sort((a, b) => (a.symbole === b.symbole ? (a.date < b.date ? -1 : 1) : a.symbole < b.symbole ? -1 : 1)).map((r) => {
+    const p = prev.get(r.symbole);
+    const out = { ...r, rendement_total: null, rendement_log: null, variation_cours: null, coupon_verse: 0, capital_rembourse: 0 };
+    if (p && r.cours_reference > 0 && p.cours_reference > 0 && (r.coupon_couru == null) === (p.coupon_couru == null)) {
+      const v0 = p.cours_reference + (p.coupon_couru || 0), v1 = r.cours_reference + (r.coupon_couru || 0);
+      const coupon = r.coupon_couru != null && r.coupon_couru < p.coupon_couru - 1e-9 ? p.coupon_net || 0 : 0;
+      const capital = p.nominal > 0 && r.nominal > 0 && r.nominal < p.nominal ? p.nominal - r.nominal : 0;
+      const tr = (v1 + coupon + capital) / v0 - 1;
+      Object.assign(out, { rendement_total: tr * 100, rendement_log: tr > -1 ? Math.log(1 + tr) : null,
+        variation_cours: (r.cours_reference / p.cours_reference - 1) * 100, coupon_verse: coupon, capital_rembourse: capital });
+    }
+    prev.set(r.symbole, r);
+    return out;
+  });
+}
+
 function obAggregate(rows, freq) {
   if (freq === "day") return rows.map((r) => ({ ...r, periode: r.date, jours_echange: r.statut === "T" ? 1 : 0, jours_seance: 1 }));
   const key = (d) => (freq === "week" ? isoWeek(d) : d.slice(0, 7));
@@ -1347,14 +1381,26 @@ function obAggregate(rows, freq) {
       cours: traded.length ? traded.at(-1).cours : null,
       volume: g.reduce((s, r) => s + (r.volume || 0), 0), valeur: g.reduce((s, r) => s + (r.valeur || 0), 0),
       statut: traded.length ? "T" : last.statut, jours_echange: traded.length, jours_seance: g.length,
+      // rendements de la période : composition des rendements quotidiens
+      ...compound(g),
     };
   });
+}
+/** Rendements d'une période à partir des rendements quotidiens : Π(1 + r) − 1, Σ log, et sommes des coupons et remboursements. */
+function compound(g) {
+  const tr = g.map((r) => r.rendement_total).filter((x) => x != null), pr = g.map((r) => r.variation_cours).filter((x) => x != null);
+  const total = tr.length ? (tr.reduce((a, x) => a * (1 + x / 100), 1) - 1) : null;
+  return {
+    rendement_total: total == null ? null : total * 100, rendement_log: total == null || total <= -1 ? null : Math.log(1 + total),
+    variation_cours: pr.length ? (pr.reduce((a, x) => a * (1 + x / 100), 1) - 1) * 100 : null,
+    coupon_verse: g.reduce((a, r) => a + (r.coupon_verse || 0), 0), capital_rembourse: g.reduce((a, r) => a + (r.capital_rembourse || 0), 0),
+  };
 }
 const OB_FREQ_LABELS = { day: "journalier", week: "hebdomadaire", month: "mensuel" };
 
 async function obBuild() {
   const freq = $("obFreq").value;
-  const rows = obAggregate(await obRows(), freq);
+  const rows = obAggregate(obWithReturns(await obRows()), freq);
   if (!rows.length) throw new Error("Aucune donnée pour ces obligations sur cette période.");
   const v = $("obVar").value, fmt = $("obFormat").value, label = OB_VAR_LABELS[v];
   const syms = [...new Set(rows.map((r) => r.symbole))].sort();
@@ -1367,7 +1413,9 @@ async function obBuild() {
   let data, style;
   if (fmt === "full") {
     data = [...rows].sort(bySymDate).map((r) => ({ symbole: r.symbole, titre: r.titre, ...timeCols(r),
-      ...Object.fromEntries(OB_COLS.slice(2).map((c) => [c, r[c]])), ...(freq === "day" ? {} : { jours_echange: r.jours_echange, jours_seance: r.jours_seance }) }));
+      ...Object.fromEntries(OB_COLS.slice(2).map((c) => [c, r[c]])), ...(freq === "day" ? {} : { jours_echange: r.jours_echange, jours_seance: r.jours_seance }),
+      coupon_verse: r.coupon_verse, capital_rembourse: r.capital_rembourse,
+      rendement_total_pct: r.rendement_total, rendement_total_log: r.rendement_log, variation_cours_pct: r.variation_cours }));
     style = { rowKey: "symbole" };
   } else if (fmt === "long") {
     data = [...rows].sort(bySymDate).map((r) => ({ symbole: r.symbole, titre: r.titre, ...timeCols(r), [label.replace(/ /g, "_")]: r[v],
@@ -1424,6 +1472,10 @@ $("obXlsx").onclick = async () => {
       { colonne: "coupon_net / prochaine_echeance", description: "montant net et date du prochain coupon" },
       { colonne: "amortissement", description: "AC amortissement constant, ACD constant avec différé, IF in fine" },
       { colonne: "marque", description: "repère du bulletin : * = paiement du coupon ce jour, # = coupon couru ex-coupon" },
+      { colonne: "rendement_total", description: "(cours de référence + coupon couru + coupon versé + capital remboursé) / (cours de référence + coupon couru de la séance précédente) − 1, en % ; coupon versé = coupon net annoncé la veille quand le coupon couru retombe ; capital remboursé = baisse de la valeur nominale restante ; hebdomadaire / mensuel : composition des rendements quotidiens" },
+      { colonne: "rendement_total_log", description: "ln(1 + rendement total)" },
+      { colonne: "variation_cours", description: "variation du cours de référence seul, en % (sans coupon ni remboursement)" },
+      { colonne: "attention", description: "la première ligne de chaque obligation est vide (pas de séance précédente dans la sélection) ; le coupon est net d'impôt ; un cours de référence sans échange reste figé, le rendement de ces jours vient surtout du coupon couru" },
       { colonne: "source", description: "Bulletins Officiels de la Cote de la BRVM (brvm.org)" },
     ], {}), "lisez-moi");
     XLSX.writeFile(wb, safeName(b.name) + ".xlsx");
