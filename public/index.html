@@ -290,6 +290,11 @@
           <option value="coupon_couru">Coupon couru</option>
           <option value="nominal">Valeur nominale restante</option>
         </select></div>
+        <div><label for="obFreq">Fréquence</label><select id="obFreq">
+          <option value="day">Journalière (chaque séance)</option>
+          <option value="week">Hebdomadaire (fin de semaine)</option>
+          <option value="month">Mensuelle (fin de mois)</option>
+        </select></div>
         <div><label for="obFormat">Format</label><select id="obFormat">
           <option value="long">Panel long : une ligne par obligation et par jour</option>
           <option value="wide">Panel large : dates en lignes, une colonne par obligation</option>
@@ -409,7 +414,9 @@ GROUP BY ticker, mois ORDER BY ticker, mois</textarea>
           obligation : cours, volume, valeur échangée, coupon couru, valeur nominale restante, prochain coupon. L'historique remonte à 2018.</p>
         <ol>
           <li>Coche les obligations voulues (recherche par nom, pays ou symbole ; filtre par catégorie).</li>
-          <li>Choisis la période, la variable (cours de référence, cours du jour, volume…) et le format (panel long, large ou complet).</li>
+          <li>Choisis la période, la variable (cours de référence, cours du jour, volume…), la fréquence (journalière, hebdomadaire ou
+            mensuelle) et le format (panel long, large ou complet). En hebdomadaire et mensuel, les cours sont ceux de la dernière séance de
+            la période, le volume et la valeur sont additionnés, et <code>jours_echange</code> compte les séances avec échange.</li>
           <li>« Afficher » montre un graphique et un aperçu ; « Excel » ou « CSV » télécharge le fichier.</li>
         </ol>
         <p>Les obligations s'échangent peu : la plupart des jours, elles sont « NC » (non cotées). Le <b>cours de référence</b> est alors le
@@ -1236,30 +1243,72 @@ async function obRows() {
   return out;
 }
 
+/** Semaine ISO d'une date : "2026-S49". */
+function isoWeek(d) {
+  const t = new Date(d + "T00:00:00Z");
+  const day = (t.getUTCDay() + 6) % 7;            // lundi = 0
+  t.setUTCDate(t.getUTCDate() - day + 3);         // jeudi de la même semaine
+  const y = t.getUTCFullYear(), first = new Date(Date.UTC(y, 0, 4));
+  const w = 1 + Math.round(((t - first) / 864e5 - 3 + ((first.getUTCDay() + 6) % 7)) / 7);
+  return `${y}-S${String(w).padStart(2, "0")}`;
+}
+
+/**
+ * Regroupe les séances par semaine ou par mois, pour chaque obligation :
+ * cours de référence, coupon couru, nominal… = dernière valeur de la période ;
+ * cours du jour = dernier cours échangé de la période (vide sans échange) ;
+ * volume et valeur = sommes ; jours_echange / jours_seance = nombres de séances.
+ */
+function obAggregate(rows, freq) {
+  if (freq === "day") return rows.map((r) => ({ ...r, periode: r.date, jours_echange: r.statut === "T" ? 1 : 0, jours_seance: 1 }));
+  const key = (d) => (freq === "week" ? isoWeek(d) : d.slice(0, 7));
+  const groups = new Map();
+  [...rows].sort((a, b) => (a.date < b.date ? -1 : 1)).forEach((r) => {
+    const k = r.symbole + "|" + key(r.date);
+    if (!groups.has(k)) groups.set(k, []);
+    groups.get(k).push(r);
+  });
+  return [...groups.values()].map((g) => {
+    const last = g.at(-1), traded = g.filter((r) => r.statut === "T");
+    return {
+      ...last, periode: key(last.date),
+      cours: traded.length ? traded.at(-1).cours : null,
+      volume: g.reduce((s, r) => s + (r.volume || 0), 0), valeur: g.reduce((s, r) => s + (r.valeur || 0), 0),
+      statut: traded.length ? "T" : last.statut, jours_echange: traded.length, jours_seance: g.length,
+    };
+  });
+}
+const OB_FREQ_LABELS = { day: "journalier", week: "hebdomadaire", month: "mensuel" };
+
 async function obBuild() {
-  const rows = await obRows();
+  const freq = $("obFreq").value;
+  const rows = obAggregate(await obRows(), freq);
   if (!rows.length) throw new Error("Aucune donnée pour ces obligations sur cette période.");
   const v = $("obVar").value, fmt = $("obFormat").value, label = OB_VAR_LABELS[v];
   const syms = [...new Set(rows.map((r) => r.symbole))].sort();
   const dates = rows.map((r) => r.date).sort();
   const who = syms.length <= 3 ? syms.join(", ") : `${syms.slice(0, 2).join(", ")} et ${syms.length - 2} autres`;
-  const name = `Obligations BRVM - ${who} - ${fmt === "full" ? "complet" : label} - ${dates[0]} a ${dates.at(-1)}${fmt === "full" ? "" : " - panel " + (fmt === "long" ? "long" : "large")}`;
+  const name = `Obligations BRVM - ${who} - ${fmt === "full" ? "complet" : label} - ${OB_FREQ_LABELS[freq]} - ${dates[0]} a ${dates.at(-1)}${fmt === "full" ? "" : " - panel " + (fmt === "long" ? "long" : "large")}`;
+  // en journalier, la période est la date ; sinon « 2026-S49 » ou « 2026-11 », et date = dernière séance de la période
+  const timeCols = (r) => (freq === "day" ? { date: r.date } : { periode: r.periode, derniere_seance: r.date });
+  const bySymDate = (a, b) => (a.symbole === b.symbole ? (a.date < b.date ? -1 : 1) : a.symbole < b.symbole ? -1 : 1);
   let data, style;
   if (fmt === "full") {
-    data = rows.map((r) => ({ symbole: r.symbole, titre: r.titre, date: r.date, ...Object.fromEntries(OB_COLS.slice(2).map((c) => [c, r[c]])) }))
-      .sort((a, b) => (a.symbole === b.symbole ? (a.date < b.date ? -1 : 1) : a.symbole < b.symbole ? -1 : 1));
+    data = [...rows].sort(bySymDate).map((r) => ({ symbole: r.symbole, titre: r.titre, ...timeCols(r),
+      ...Object.fromEntries(OB_COLS.slice(2).map((c) => [c, r[c]])), ...(freq === "day" ? {} : { jours_echange: r.jours_echange, jours_seance: r.jours_seance }) }));
     style = { rowKey: "symbole" };
   } else if (fmt === "long") {
-    data = rows.map((r) => ({ symbole: r.symbole, titre: r.titre, date: r.date, [label.replace(/ /g, "_")]: r[v], echange: r.statut === "T" ? 1 : 0 }))
-      .sort((a, b) => (a.symbole === b.symbole ? (a.date < b.date ? -1 : 1) : a.symbole < b.symbole ? -1 : 1));
+    data = [...rows].sort(bySymDate).map((r) => ({ symbole: r.symbole, titre: r.titre, ...timeCols(r), [label.replace(/ /g, "_")]: r[v],
+      ...(freq === "day" ? { echange: r.jours_echange } : { jours_echange: r.jours_echange }) }));
     style = { rowKey: "symbole" };
   } else {
-    const byDate = new Map();
-    rows.forEach((r) => { if (!byDate.has(r.date)) byDate.set(r.date, { date: r.date }); byDate.get(r.date)[r.symbole] = r[v]; });
-    data = [...byDate.keys()].sort().map((d) => Object.fromEntries([["date", d], ...syms.map((s) => [s, byDate.get(d)[s] ?? null])]));
+    const col = freq === "day" ? "date" : "periode";
+    const byPer = new Map();
+    rows.forEach((r) => { const k = r[col]; if (!byPer.has(k)) byPer.set(k, {}); byPer.get(k)[r.symbole] = r[v]; });
+    data = [...byPer.keys()].sort().map((k) => Object.fromEntries([[col, k], ...syms.map((s) => [s, byPer.get(k)[s] ?? null])]));
     style = { byColumn: true, fixed: 1 };
   }
-  return { rows, data, style, name, syms, v, label };
+  return { rows, data, style, name, syms, v, label, freq };
 }
 
 $("obShow").onclick = async () => {
@@ -1268,7 +1317,8 @@ $("obShow").onclick = async () => {
     out.innerHTML = '<p class="hint">Chargement…</p>';
     const b = await obBuild();
     const traded = b.rows.filter((r) => r.statut === "T").length;
-    out.innerHTML = `<p class="ok">✅ ${b.rows.length} lignes (${b.syms.length} obligation(s)), dont ${traded} jour(s) avec échange.</p>`;
+    const unit = { day: "séance(s)", week: "semaine(s)", month: "mois" }[b.freq];
+    out.innerHTML = `<p class="ok">✅ ${b.rows.length} lignes (${b.syms.length} obligation(s), ${unit}), dont ${traded} avec au moins un échange.</p>`;
     $("obChart").hidden = false;
     const dark = matchMedia("(prefers-color-scheme: dark)").matches, grid = dark ? "#2a2f39" : "#e3e6eb";
     const bar = b.v === "volume" || b.v === "valeur";
@@ -1294,6 +1344,8 @@ $("obXlsx").onclick = async () => {
       { colonne: "cours", description: "cours du jour, seulement les jours d'échange (vide sinon)" },
       { colonne: "volume / valeur", description: "nombre de titres échangés / montant échangé en FCFA" },
       { colonne: "echange / statut", description: "1 ou T = échangée ce jour ; NC = non cotée (pas d'échange) ; SP = suspendue" },
+      { colonne: "periode / derniere_seance", description: "hebdomadaire : semaine ISO (2026-S49) ; mensuel : mois (2026-11) ; derniere_seance = date de la dernière séance de la période, d'où viennent les cours" },
+      { colonne: "jours_echange / jours_seance", description: "hebdomadaire ou mensuel : nombre de séances avec échange / nombre de séances dans la période ; volume et valeur = sommes de la période" },
       { colonne: "nominal", description: "valeur nominale restante (diminue avec les remboursements)" },
       { colonne: "coupon_couru", description: "intérêts accumulés depuis le dernier coupon (FCFA par titre)" },
       { colonne: "periodicite", description: "A annuel, S semestriel, T trimestriel" },
