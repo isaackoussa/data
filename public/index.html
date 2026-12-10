@@ -181,6 +181,13 @@
             <option value="wide">Panel large : dates en lignes, une colonne par action</option>
             <option value="full">Complet : toutes les colonnes, un onglet Excel par action</option>
           </select></div>
+        <div><label for="expFreq">Fréquence</label>
+          <select id="expFreq">
+            <option value="base" selected>Telle que téléchargée</option>
+            <option value="day">Journalière</option>
+            <option value="week">Hebdomadaire (fin de semaine)</option>
+            <option value="month">Mensuelle (fin de mois)</option>
+          </select></div>
         <div id="expVarBox"><label for="expVar">Variable</label>
           <select id="expVar">
             <option value="open" selected>Prix d'ouverture</option><option value="close">Prix de clôture</option>
@@ -395,7 +402,9 @@ GROUP BY ticker, mois ORDER BY ticker, mois</textarea>
           <li><b>Graphique</b> : une seule action → chandeliers (ouverture, plus haut, plus bas, clôture) ; plusieurs → courbes.
             « Comparer en base 100 » met toutes les courbes au même point de départ pour comparer les performances.</li>
           <li><b>Statistiques</b> : dernier cours, performance sur la période, plus haut, plus bas, volatilité.</li>
-          <li><b>Export</b> : choisis le <b>format</b> (voir le lexique) et la <b>variable</b> (ouverture, clôture…). Le fichier Excel
+          <li><b>Export</b> : choisis le <b>format</b> (voir le lexique), la <b>fréquence</b> (telle que téléchargée, journalière,
+            hebdomadaire ou mensuelle : ouverture de la première séance, plus haut et plus bas de la période, clôture de la dernière séance,
+            volume additionné) et la <b>variable</b> (ouverture, clôture…). Le fichier Excel
             a une couleur par action ; le fichier porte le nom des données, de l'intervalle et de la période.</li>
         </ul></details>
       <details><summary>🌍 Banque mondiale : indicateurs économiques par pays</summary>
@@ -917,24 +926,64 @@ $("refreshBtn").onclick = () => { cache.clear(); loadSummary(); };
 const VAR_LABELS = { open: "ouverture", close: "cloture", adj_close: "cloture ajustee", high: "plus haut", low: "plus bas", volume: "volume" };
 $("expFormat").onchange = () => { $("expVarBox").hidden = $("expFormat").value === "full"; };
 
-/** Renvoie { rows, name } selon le format choisi. */
+const STOCK_FREQ_LABELS = { base: "", day: "journalier", week: "hebdomadaire", month: "mensuel" };
+
+/**
+ * Regroupe les cotations d'actions par jour, semaine (ISO) ou mois, pour chaque action :
+ * ouverture = première séance, plus haut = maximum, plus bas = minimum, clôture et clôture ajustée = dernière séance,
+ * volume = somme ; periode = « 2026-12-09 », « 2026-S50 » ou « 2026-12 », date = dernière séance de la période.
+ * freq "base" : données telles que téléchargées.
+ */
+function stockAggregate(rows, freq) {
+  if (!freq || freq === "base") return rows;
+  const key = (d) => (freq === "day" ? d.slice(0, 10) : freq === "week" ? isoWeek(d.slice(0, 10)) : d.slice(0, 7));
+  const groups = new Map();
+  [...rows].sort((a, b) => (a.date < b.date ? -1 : 1)).forEach((r) => {
+    const k = r.ticker + "|" + key(r.date);
+    if (!groups.has(k)) groups.set(k, []);
+    groups.get(k).push(r);
+  });
+  const num = (xs) => xs.filter((x) => x != null);
+  return [...groups.values()].map((g) => {
+    const first = g[0], last = g.at(-1), hi = num(g.map((r) => r.high)), lo = num(g.map((r) => r.low));
+    return {
+      ticker: last.ticker, nom: last.nom, periode: key(last.date), date: last.date,
+      open: first.open, high: hi.length ? Math.max(...hi) : null, low: lo.length ? Math.min(...lo) : null,
+      close: last.close, adj_close: last.adj_close, volume: g.reduce((s, r) => s + (r.volume || 0), 0), seances: g.length,
+    };
+  });
+}
+
+/** Renvoie { rows, name } selon le format et la fréquence choisis. */
 function exportData() {
-  const format = $("expFormat").value, v = $("expVar").value;
-  if (format === "full") return { rows: current, name: currentName, full: true };
-  const name = `${currentName} - ${VAR_LABELS[v]} - panel ${format === "long" ? "long" : "large"}`;
+  const format = $("expFormat").value, v = $("expVar").value, freq = $("expFreq").value;
+  const data = stockAggregate(current, freq);
+  const agg = freq !== "base";
+  // nom de fichier : la fréquence choisie remplace l'intervalle d'origine (« journalier » -> « mensuel »)
+  const base = $("dbInterval").value, fromLabel = ` - ${INTERVAL_LABELS[base] || base} - `;
+  const baseName = agg && currentName.includes(fromLabel) ? currentName.replace(fromLabel, ` - ${STOCK_FREQ_LABELS[freq]} - `) : currentName;
+  const freqName = agg && baseName === currentName ? ` - ${STOCK_FREQ_LABELS[freq]}` : "";
+  // en données agrégées : periode (2026-S50, 2026-12…) puis derniere_seance
+  const time = (r) => (agg ? { periode: r.periode, derniere_seance: r.date } : { date: r.date });
+  if (format === "full") {
+    const rows = agg ? data.map(({ periode, date, ...r }) => ({ ticker: r.ticker, nom: r.nom, periode, derniere_seance: date, ...r })) : data;
+    return { rows, name: baseName + freqName, full: true };
+  }
+  const name = `${baseName}${freqName} - ${VAR_LABELS[v]} - panel ${format === "long" ? "long" : "large"}`;
   if (format === "long") {
-    // panel long : identifiant (ticker), temps (date), valeur — trié par action puis par date
-    const rows = current.map((r) => ({ ticker: r.ticker, nom: r.nom, date: r.date, [VAR_LABELS[v]]: r[v] }))
-      .sort((a, b) => (a.ticker === b.ticker ? (a.date < b.date ? -1 : 1) : a.ticker < b.ticker ? -1 : 1));
+    // panel long : identifiant (ticker), temps (date ou période), valeur — trié par action puis par date
+    const rows = data.map((r) => ({ ticker: r.ticker, nom: r.nom, ...time(r), [VAR_LABELS[v]]: r[v] }))
+      .sort((a, b) => (a.ticker === b.ticker ? ((a.derniere_seance || a.date) < (b.derniere_seance || b.date) ? -1 : 1) : a.ticker < b.ticker ? -1 : 1));
     return { rows, name };
   }
-  // panel large : une ligne par date, une colonne par action (vide si pas de cotation ce jour-là)
+  // panel large : une ligne par date (ou période), une colonne par action (vide si pas de cotation)
+  const col = agg ? "periode" : "date";
   const labels = new Map();
-  current.forEach((r) => labels.set(r.ticker, r.nom ? `${r.nom} (${r.ticker})` : r.ticker));
-  const byDate = new Map();
-  current.forEach((r) => { if (!byDate.has(r.date)) byDate.set(r.date, { date: r.date }); byDate.get(r.date)[labels.get(r.ticker)] = r[v]; });
-  const cols = ["date", ...labels.values()];
-  const rows = [...byDate.keys()].sort().map((d) => Object.fromEntries(cols.map((c) => [c, byDate.get(d)[c] ?? null])));
+  data.forEach((r) => labels.set(r.ticker, r.nom ? `${r.nom} (${r.ticker})` : r.ticker));
+  const byKey = new Map();
+  data.forEach((r) => { if (!byKey.has(r[col])) byKey.set(r[col], { [col]: r[col] }); byKey.get(r[col])[labels.get(r.ticker)] = r[v]; });
+  const cols = [col, ...labels.values()];
+  const rows = [...byKey.keys()].sort().map((d) => Object.fromEntries(cols.map((c) => [c, byKey.get(d)[c] ?? null])));
   return { rows, name };
 }
 $("csvBtn").onclick = () => { const e = exportData(); exportCsv(e.rows, e.name); };
@@ -1367,7 +1416,7 @@ function bookLoad() {
   try { const d = JSON.parse(localStorage.getItem("book_panels") || "null"); if (d) { BOOK = d.panels || []; return d.name; } } catch {}
   return null;
 }
-const newStockPanel = () => ({ kind: "stock", title: "", interval: "1d", tickers: [], start: "", end: "", variable: "open", format: "long" });
+const newStockPanel = () => ({ kind: "stock", title: "", interval: "1d", freq: "base", tickers: [], start: "", end: "", variable: "open", format: "long" });
 const newWbPanel = () => ({ kind: "wb", title: "", indicator: "", countries: [], start: "", end: "", format: "long" });
 
 async function bookInit() {
@@ -1399,6 +1448,8 @@ function bookRender() {
       ${p.kind === "stock" ? `
       <div><label>Intervalle</label><select data-f="interval" data-rerender="1">${[...new Set(SUMMARY.map((s) => s.interval))].concat(SUMMARY.length ? [] : ["1d"])
         .map((v) => `<option value="${esc(v)}" ${v === p.interval ? "selected" : ""}>${esc(INTERVAL_LABELS[v] || v)}</option>`).join("")}</select></div>
+      <div><label>Fréquence</label><select data-f="freq">${[["base", "telle que téléchargée"], ["day", "journalière"], ["week", "hebdomadaire"], ["month", "mensuelle"]]
+        .map(([v, l]) => `<option value="${v}" ${v === (p.freq || "base") ? "selected" : ""}>${l}</option>`).join("")}</select></div>
       <div><label>Variable</label><select data-f="variable">${Object.entries(VAR_LABELS).map(([v, l]) => `<option value="${v}" ${v === p.variable ? "selected" : ""}>${esc(l)}</option>`).join("")}</select></div>
       <div><label>Format</label><select data-f="format">${Object.entries(FORMAT_LABELS).map(([v, l]) => `<option value="${v}" ${v === p.format ? "selected" : ""}>${esc(l)}</option>`).join("")}</select></div>
       <div><label>Du</label><input type="date" data-f="start" value="${esc(p.start)}"></div>
@@ -1462,7 +1513,7 @@ async function bookRenderChips(box, p) {
 }
 
 function bookAutoTitle(p, i) {
-  if (p.kind === "stock") return `P${i + 1} ${p.format === "full" ? "complet" : VAR_LABELS[p.variable] || ""} ${p.interval}`.slice(0, 31);
+  if (p.kind === "stock") return `P${i + 1} ${p.format === "full" ? "complet" : VAR_LABELS[p.variable] || ""} ${p.freq && p.freq !== "base" ? STOCK_FREQ_LABELS[p.freq] : p.interval}`.slice(0, 31);
   const m = WB_SUMMARY.find((x) => x.id === p.indicator);
   return `P${i + 1} ${m ? m.name : "Banque mondiale"}`.slice(0, 31);
 }
@@ -1474,14 +1525,20 @@ async function bookStockRows(p) {
     .map((r) => Object.fromEntries(COLS.map((c, k) => [c, r[k]])))
     .filter((r) => (!p.start || r.date >= p.start) && (!p.end || r.date.slice(0, 10) <= p.end))
     .map((r) => ({ ticker: d.ticker, nom: d.info?.name || "", ...r })));
+  const agg = p.freq && p.freq !== "base";
+  const data = stockAggregate(all, p.freq);
   const v = p.variable, label = VAR_LABELS[v];
-  if (p.format === "full") return { rows: all, style: { rowKey: "ticker" } };
-  if (p.format === "long") return { rows: all.map((r) => ({ ticker: r.ticker, nom: r.nom, date: r.date, [label]: r[v] })), style: { rowKey: "ticker" } };
+  const time = (r) => (agg ? { periode: r.periode, derniere_seance: r.date } : { date: r.date });
+  if (p.format === "full") {
+    return { rows: data.map(({ ticker, nom, periode, date, ...r }) => ({ ticker, nom, ...time({ periode, date }), ...r })), style: { rowKey: "ticker" } };
+  }
+  if (p.format === "long") return { rows: data.map((r) => ({ ticker: r.ticker, nom: r.nom, ...time(r), [label]: r[v] })), style: { rowKey: "ticker" } };
+  const col = agg ? "periode" : "date";
   const labels = new Map(docs.map((d) => [d.ticker, d.info?.name ? `${d.info.name} (${d.ticker})` : d.ticker]));
-  const byDate = new Map();
-  all.forEach((r) => { if (!byDate.has(r.date)) byDate.set(r.date, {}); byDate.get(r.date)[labels.get(r.ticker)] = r[v]; });
+  const byKey = new Map();
+  data.forEach((r) => { if (!byKey.has(r[col])) byKey.set(r[col], {}); byKey.get(r[col])[labels.get(r.ticker)] = r[v]; });
   const cols = [...labels.values()];
-  return { rows: [...byDate.keys()].sort().map((d) => ({ date: d, ...Object.fromEntries(cols.map((c) => [c, byDate.get(d)[c] ?? null])) })),
+  return { rows: [...byKey.keys()].sort().map((d) => ({ [col]: d, ...Object.fromEntries(cols.map((c) => [c, byKey.get(d)[c] ?? null])) })),
            style: { byColumn: true, fixed: 1 } };
 }
 
@@ -1515,13 +1572,13 @@ async function bookGenerate() {
       let sheet = (p.title.trim() || bookAutoTitle(p, i)).replace(/[\\/?*\[\]:]/g, "_").slice(0, 31);
       for (let k = 2; used.has(sheet.toLowerCase()); k++) sheet = sheet.slice(0, 28) + " " + k;
       used.add(sheet.toLowerCase());
-      const dates = built.rows.map((r) => String(r.date ?? r.annee ?? "")).filter(Boolean).sort();
+      const dates = built.rows.map((r) => String(r.date ?? r.derniere_seance ?? r.periode ?? r.annee ?? "")).filter(Boolean).sort();
       const who = p.kind === "stock" ? p.tickers.map((t) => SUMMARY.find((s) => s.ticker === t && s.interval === p.interval)?.name || t)
                                      : p.countries.map((c) => (WB_SUMMARY.length && wbDocs.get(p.indicator)?.rows.find((r) => r[0] === c)?.[1]) || c);
       summary.push({
         "n°": i + 1, onglet: sheet, source: p.kind === "stock" ? "Bourse (Yahoo Finance)" : "Banque mondiale",
         contenu: who.join(", "),
-        variable: p.kind === "stock" ? `${p.format === "full" ? "toutes" : VAR_LABELS[p.variable]} (${INTERVAL_LABELS[p.interval] || p.interval})` : built.name,
+        variable: p.kind === "stock" ? `${p.format === "full" ? "toutes" : VAR_LABELS[p.variable]} (${p.freq && p.freq !== "base" ? STOCK_FREQ_LABELS[p.freq] : INTERVAL_LABELS[p.interval] || p.interval})` : built.name,
         format: FORMAT_LABELS[p.format], "début": dates[0] || "", fin: dates.at(-1) || "", lignes: built.rows.length,
       });
       sheets.push([sheet, built]);
