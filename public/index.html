@@ -193,6 +193,7 @@
             <option value="open" selected>Prix d'ouverture</option><option value="close">Prix de clôture</option>
             <option value="adj_close">Clôture ajustée</option><option value="high">Plus haut</option>
             <option value="low">Plus bas</option><option value="volume">Volume</option>
+            <option value="ret">Rendement (%)</option><option value="logret">Rendement logarithmique</option>
           </select></div>
       </div>
       <div class="row" style="margin-top:8px">
@@ -404,7 +405,8 @@ GROUP BY ticker, mois ORDER BY ticker, mois</textarea>
           <li><b>Statistiques</b> : dernier cours, performance sur la période, plus haut, plus bas, volatilité.</li>
           <li><b>Export</b> : choisis le <b>format</b> (voir le lexique), la <b>fréquence</b> (telle que téléchargée, journalière,
             hebdomadaire ou mensuelle : ouverture de la première séance, plus haut et plus bas de la période, clôture de la dernière séance,
-            volume additionné) et la <b>variable</b> (ouverture, clôture…). Le fichier Excel
+            volume additionné) et la <b>variable</b> (ouverture, clôture… ou <b>rendement</b> simple en % ou logarithmique, calculé
+            d'une période à la précédente sur la clôture ajustée). Le fichier Excel
             a une couleur par action ; le fichier porte le nom des données, de l'intervalle et de la période.</li>
         </ul></details>
       <details><summary>🌍 Banque mondiale : indicateurs économiques par pays</summary>
@@ -465,6 +467,9 @@ GROUP BY ticker, mois ORDER BY ticker, mois</textarea>
         <dt>Complet</dt><dd>Toutes les colonnes (ouverture, plus haut, plus bas, clôture, clôture ajustée, volume).</dd>
         <dt>Base 100</dt><dd>Chaque série est divisée par sa première valeur puis multipliée par 100 : toutes partent de 100, ce qui
           permet de comparer les performances quel que soit le niveau de prix.</dd>
+        <dt>Rendement</dt><dd>Variation de la clôture ajustée d'une période à la précédente (jour, semaine ou mois selon la fréquence
+          choisie). <i>Simple</i> : (P / P précédent − 1) × 100, en %. <i>Logarithmique</i> : ln(P / P précédent), pratique en
+          économétrie car il s'additionne dans le temps. Vide pour la première période de chaque action.</dd>
         <dt>Performance</dt><dd>Variation en % entre la première et la dernière clôture ajustée de la période affichée.</dd>
         <dt>Cours de référence</dt><dd>Pour une obligation, le dernier cours connu. Il est repris tel quel les jours sans échange.</dd>
         <dt>NC / SP</dt><dd>Dans le bulletin de la BRVM : NC = non cotée ce jour (aucun échange), SP = cotation suspendue.</dd>
@@ -923,7 +928,25 @@ $("dbInterval").onchange = () => { selected.clear(); renderChips(); };
 ["dbStart", "dbEnd", "base100"].forEach((id) => $(id).onchange = renderView);
 $("refreshBtn").onclick = () => { cache.clear(); loadSummary(); };
 // ---------- export (complet ou panel) ----------
-const VAR_LABELS = { open: "ouverture", close: "cloture", adj_close: "cloture ajustee", high: "plus haut", low: "plus bas", volume: "volume" };
+const VAR_LABELS = { open: "ouverture", close: "cloture", adj_close: "cloture ajustee", high: "plus haut", low: "plus bas", volume: "volume",
+                     ret: "rendement pct", logret: "rendement log" };
+/** Format complet : noms de colonnes explicites pour les rendements. */
+const renameReturns = ({ ret, logret, ...r }) => ({ ...r, rendement_pct: ret, rendement_log: logret });
+
+/**
+ * Ajoute les rendements de chaque action, d'une ligne (séance ou période) à la précédente,
+ * calculés sur la clôture ajustée (dividendes et divisions d'actions pris en compte ; clôture si absente) :
+ * ret = (P / P précédent − 1) × 100, en % ; logret = ln(P / P précédent). Vides pour la première ligne de chaque action.
+ */
+function withReturns(rows) {
+  const prev = new Map();
+  return [...rows].sort((a, b) => (a.ticker === b.ticker ? (a.date < b.date ? -1 : 1) : a.ticker < b.ticker ? -1 : 1)).map((r) => {
+    const price = r.adj_close ?? r.close, p0 = prev.get(r.ticker);
+    if (price > 0) prev.set(r.ticker, price);
+    const ok = p0 > 0 && price > 0;
+    return { ...r, ret: ok ? (price / p0 - 1) * 100 : null, logret: ok ? Math.log(price / p0) : null };
+  });
+}
 $("expFormat").onchange = () => { $("expVarBox").hidden = $("expFormat").value === "full"; };
 
 const STOCK_FREQ_LABELS = { base: "", day: "journalier", week: "hebdomadaire", month: "mensuel" };
@@ -957,7 +980,7 @@ function stockAggregate(rows, freq) {
 /** Renvoie { rows, name } selon le format et la fréquence choisis. */
 function exportData() {
   const format = $("expFormat").value, v = $("expVar").value, freq = $("expFreq").value;
-  const data = stockAggregate(current, freq);
+  const data = withReturns(stockAggregate(current, freq));
   const agg = freq !== "base";
   // nom de fichier : la fréquence choisie remplace l'intervalle d'origine (« journalier » -> « mensuel »)
   const base = $("dbInterval").value, fromLabel = ` - ${INTERVAL_LABELS[base] || base} - `;
@@ -966,7 +989,7 @@ function exportData() {
   // en données agrégées : periode (2026-S50, 2026-12…) puis derniere_seance
   const time = (r) => (agg ? { periode: r.periode, derniere_seance: r.date } : { date: r.date });
   if (format === "full") {
-    const rows = agg ? data.map(({ periode, date, ...r }) => ({ ticker: r.ticker, nom: r.nom, periode, derniere_seance: date, ...r })) : data;
+    const rows = (agg ? data.map(({ periode, date, ...r }) => ({ ticker: r.ticker, nom: r.nom, periode, derniere_seance: date, ...r })) : data).map(renameReturns);
     return { rows, name: baseName + freqName, full: true };
   }
   const name = `${baseName}${freqName} - ${VAR_LABELS[v]} - panel ${format === "long" ? "long" : "large"}`;
@@ -1526,11 +1549,11 @@ async function bookStockRows(p) {
     .filter((r) => (!p.start || r.date >= p.start) && (!p.end || r.date.slice(0, 10) <= p.end))
     .map((r) => ({ ticker: d.ticker, nom: d.info?.name || "", ...r })));
   const agg = p.freq && p.freq !== "base";
-  const data = stockAggregate(all, p.freq);
+  const data = withReturns(stockAggregate(all, p.freq));
   const v = p.variable, label = VAR_LABELS[v];
   const time = (r) => (agg ? { periode: r.periode, derniere_seance: r.date } : { date: r.date });
   if (p.format === "full") {
-    return { rows: data.map(({ ticker, nom, periode, date, ...r }) => ({ ticker, nom, ...time({ periode, date }), ...r })), style: { rowKey: "ticker" } };
+    return { rows: data.map(({ ticker, nom, periode, date, ...r }) => renameReturns({ ticker, nom, ...time({ periode, date }), ...r })), style: { rowKey: "ticker" } };
   }
   if (p.format === "long") return { rows: data.map((r) => ({ ticker: r.ticker, nom: r.nom, ...time(r), [label]: r[v] })), style: { rowKey: "ticker" } };
   const col = agg ? "periode" : "date";
