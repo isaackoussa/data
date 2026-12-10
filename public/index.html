@@ -286,23 +286,10 @@
       <div class="table-wrap" style="max-height:380px"><table id="obTable"></table></div>
     </div>
     <div class="card">
-      <h2 style="margin-top:0">2. Choisis la période, la variable et le format</h2>
+      <h2 style="margin-top:0">2. Choisis la période, les variables et le format</h2>
       <div class="grid">
         <div><label for="obFrom">Du</label><input type="date" id="obFrom"></div>
         <div><label for="obTo">Au</label><input type="date" id="obTo"></div>
-        <div><label for="obVar">Variable</label><select id="obVar">
-          <option value="cours_reference">Cours de référence</option>
-          <option value="cours">Cours du jour (seulement si échange)</option>
-          <option value="volume">Volume (titres échangés)</option>
-          <option value="valeur">Valeur échangée (FCFA)</option>
-          <option value="coupon_couru">Coupon couru</option>
-          <option value="nominal">Valeur nominale restante</option>
-          <option value="rendement_actuariel">Rendement actuariel (%)</option>
-          <option value="maturite_residuelle">Maturité résiduelle (années)</option>
-          <option value="rendement_total">Rendement total (%) : cours + coupons + remboursements</option>
-          <option value="rendement_log">Rendement total logarithmique</option>
-          <option value="variation_cours">Variation du cours seul (%)</option>
-        </select></div>
         <div><label for="obFreq">Fréquence</label><select id="obFreq">
           <option value="day">Journalière (chaque séance)</option>
           <option value="week">Hebdomadaire (fin de semaine)</option>
@@ -314,6 +301,9 @@
           <option value="full">Complet : toutes les colonnes du bulletin</option>
         </select></div>
       </div>
+      <label style="margin-top:10px">Variables à exporter (coche-en autant que tu veux)
+        <button class="linkbtn" id="obVarsAll" type="button">tout cocher</button><button class="linkbtn" id="obVarsNone" type="button">tout décocher</button></label>
+      <div class="chips" id="obVars"></div>
       <label class="inline" style="margin-top:8px"><input type="checkbox" id="obTradedDays"> seulement les jours où l'obligation a été échangée</label>
       <label class="inline" style="margin-top:4px"><input type="checkbox" id="obFullSpan"> seulement les obligations cotées sur toute la période choisie (panel sans trou)</label>
       <label class="inline" style="margin-top:4px"><input type="checkbox" id="obBalanced"> panel cylindré : toutes les périodes pour chaque obligation (vide et <code>cotee</code> = 0 quand elle n'était pas cotée)</label>
@@ -432,7 +422,8 @@ GROUP BY ticker, mois ORDER BY ticker, mois</textarea>
           obligation : cours, volume, valeur échangée, coupon couru, valeur nominale restante, prochain coupon. L'historique remonte à 2018.</p>
         <ol>
           <li>Coche les obligations voulues (recherche par nom, pays ou symbole ; filtre par catégorie).</li>
-          <li>Choisis la période, la variable (cours de référence, cours du jour, volume…), la fréquence (journalière, hebdomadaire ou
+          <li>Choisis la période, les <b>variables</b> à cocher (autant que tu veux : cours, volume, valeur, nombre de séances, nominal, coupon
+            couru, rendement actuariel, maturité résiduelle, rendements…), la fréquence (journalière, hebdomadaire ou
             mensuelle) et le format (panel long, large ou complet). En hebdomadaire et mensuel, les cours sont ceux de la dernière séance de
             la période, le volume et la valeur sont additionnés, et <code>jours_echange</code> compte les séances avec échange.</li>
           <li>« Afficher » montre un graphique et un aperçu ; « Excel » ou « CSV » télécharge le fichier.</li>
@@ -1256,6 +1247,28 @@ const OB_VAR_LABELS = { rendement_actuariel: "rendement actuariel pct", maturite
                         rendement_total: "rendement total pct", rendement_log: "rendement total log", variation_cours: "variation cours pct",
                         cours_reference: "cours de reference", cours: "cours du jour", volume: "volume", valeur: "valeur echangee",
                         coupon_couru: "coupon couru", nominal: "valeur nominale" };
+// [clé, libellé, nom de colonne dans les fichiers]
+const OB_VARS = [
+  ["cours_reference", "Cours de référence", "cours_reference"], ["cours", "Cours du jour (si échange)", "cours"],
+  ["volume", "Volume (titres)", "volume"], ["valeur", "Valeur échangée (FCFA)", "valeur"], ["jours_seance", "Nombre de séances", "jours_seance"],
+  ["nominal", "Valeur nominale restante", "nominal"], ["coupon_couru", "Coupon couru", "coupon_couru"],
+  ["rendement_actuariel", "Rendement actuariel (%)", "rendement_actuariel_pct"], ["maturite_residuelle", "Maturité résiduelle (années)", "maturite_residuelle"],
+  ["rendement_total", "Rendement total (%)", "rendement_total_pct"], ["rendement_log", "Rendement total log", "rendement_total_log"],
+  ["variation_cours", "Variation du cours (%)", "variation_cours_pct"],
+];
+const OB_COL = Object.fromEntries(OB_VARS.map(([k, , c]) => [k, c]));
+let obVarSel = new Set(["cours_reference", "volume", "valeur", "rendement_actuariel", "maturite_residuelle"]);
+try { const v = JSON.parse(localStorage.getItem("ob_vars") || "null"); if (Array.isArray(v) && v.length) obVarSel = new Set(v); } catch {}
+function obRenderVars() {
+  $("obVars").innerHTML = OB_VARS.map(([k, l]) => `<span class="chip ${obVarSel.has(k) ? "on" : ""}" data-v="${k}">${esc(l)}</span>`).join("");
+  $("obVars").querySelectorAll("[data-v]").forEach((c) => c.onclick = () => {
+    obVarSel.has(c.dataset.v) ? obVarSel.delete(c.dataset.v) : obVarSel.add(c.dataset.v); obSaveVars(); obRenderVars();
+  });
+}
+const obSaveVars = () => { try { localStorage.setItem("ob_vars", JSON.stringify([...obVarSel])); } catch {} };
+obRenderVars();
+$("obVarsAll").onclick = () => { obVarSel = new Set(OB_VARS.map(([k]) => k)); obSaveVars(); obRenderVars(); };
+$("obVarsNone").onclick = () => { obVarSel.clear(); obSaveVars(); obRenderVars(); };
 const OB_STATUT = { T: "échangée", NC: "non cotée (pas d'échange)", SP: "suspendue" };
 
 async function obInit() {
@@ -1506,7 +1519,9 @@ async function obBuild() {
   if (!rows.length) throw new Error("Aucune donnée pour ces obligations sur cette période" + ($("obFullSpan").checked ? " (aucune n'est cotée sur toute la période : raccourcis la période ou décoche l'option)." : "."));
   const balanced = $("obBalanced").checked;
   if (balanced) rows = obBalance(rows);
-  const v = $("obVar").value, fmt = $("obFormat").value, label = OB_VAR_LABELS[v];
+  const vars = OB_VARS.map(([k]) => k).filter((k) => obVarSel.has(k)), fmt = $("obFormat").value;
+  if (!vars.length && fmt !== "full") throw new Error("Coche au moins une variable à exporter.");
+  const v = vars[0], label = vars.length === 1 ? OB_COL[v].replace(/_/g, " ") : `${vars.length} variables`;
   const syms = [...new Set(rows.map((r) => r.symbole))].sort();
   const dates = rows.map((r) => r.date).sort();
   const who = syms.length <= 3 ? syms.join(", ") : `${syms.slice(0, 2).join(", ")} et ${syms.length - 2} autres`;
@@ -1514,7 +1529,7 @@ async function obBuild() {
   // en journalier, la période est la date ; sinon « 2026-S49 » ou « 2026-11 », et date = dernière séance de la période
   const timeCols = (r) => (freq === "day" ? { date: r.date } : { periode: r.periode, derniere_seance: r.date });
   const bySymDate = (a, b) => (a.symbole === b.symbole ? (a.date < b.date ? -1 : 1) : a.symbole < b.symbole ? -1 : 1);
-  let data, style;
+  let data, style, sheets = null;
   if (fmt === "full") {
     data = [...rows].sort(bySymDate).map((r) => ({ symbole: r.symbole, titre: r.titre, ...timeCols(r),
       ...Object.fromEntries(OB_COLS.slice(2).map((c) => [c, r[c]])), ...(freq === "day" ? {} : { jours_echange: r.jours_echange, jours_seance: r.jours_seance }),
@@ -1523,17 +1538,23 @@ async function obBuild() {
       rendement_actuariel_pct: r.rendement_actuariel, maturite_residuelle: r.maturite_residuelle, ...(balanced ? { cotee: r.cotee } : {}) }));
     style = { rowKey: "symbole" };
   } else if (fmt === "long") {
-    data = [...rows].sort(bySymDate).map((r) => ({ symbole: r.symbole, titre: r.titre, ...timeCols(r), [label.replace(/ /g, "_")]: r[v] ?? null,
+    // panel long : une colonne par variable cochée
+    data = [...rows].sort(bySymDate).map((r) => ({ symbole: r.symbole, titre: r.titre, ...timeCols(r),
+      ...Object.fromEntries(vars.map((k) => [OB_COL[k], r[k] ?? null])),
       ...(freq === "day" ? { echange: r.jours_echange } : { jours_echange: r.jours_echange }), ...(balanced ? { cotee: r.cotee } : {}) }));
     style = { rowKey: "symbole" };
   } else {
+    // panel large : une feuille Excel par variable ; en CSV, colonnes « symbole variable »
     const col = freq === "day" ? "date" : "periode";
-    const byPer = new Map();
-    rows.forEach((r) => { const k = r[col]; if (!byPer.has(k)) byPer.set(k, {}); byPer.get(k)[r.symbole] = r[v]; });
-    data = [...byPer.keys()].sort().map((k) => Object.fromEntries([[col, k], ...syms.map((s) => [s, byPer.get(k)[s] ?? null])]));
+    const per = [...new Set(rows.map((r) => r[col]))].sort();
+    const at = new Map(rows.map((r) => [r.symbole + "|" + r[col], r]));
+    const wide = (k) => per.map((p) => Object.fromEntries([[col, p], ...syms.map((s) => [s, at.get(s + "|" + p)?.[k] ?? null])]));
+    sheets = vars.map((k) => [OB_COL[k], wide(k)]);
+    data = vars.length === 1 ? sheets[0][1]
+      : per.map((p) => Object.fromEntries([[col, p], ...vars.flatMap((k) => syms.map((s) => [`${s} ${OB_COL[k]}`, at.get(s + "|" + p)?.[k] ?? null]))]));
     style = { byColumn: true, fixed: 1 };
   }
-  return { rows, data, style, name, syms, v, label, freq };
+  return { rows, data, style, sheets, name, syms, v, label: OB_COL[v] ? OB_COL[v].replace(/_/g, " ") : "", freq };
 }
 
 $("obShow").onclick = async () => {
@@ -1562,7 +1583,8 @@ $("obXlsx").onclick = async () => {
   try {
     const b = await obBuild();
     const wb = XLSX.utils.book_new();
-    XLSX.utils.book_append_sheet(wb, styledSheet(b.data, b.style), "donnees");
+    if (b.sheets && b.sheets.length > 1) b.sheets.forEach(([n, d]) => XLSX.utils.book_append_sheet(wb, styledSheet(d, b.style), n.slice(0, 31)));
+    else XLSX.utils.book_append_sheet(wb, styledSheet(b.data, b.style), "donnees");
     XLSX.utils.book_append_sheet(wb, styledSheet(b.syms.map((s) => ({ symbole: s, ...OB_INDEX.obligations[s] })), { rowKey: "symbole" }), "obligations");
     XLSX.utils.book_append_sheet(wb, styledSheet([
       { colonne: "cours_reference", description: "cours de référence du jour : dernier cours connu, utilisé quand il n'y a pas d'échange" },
