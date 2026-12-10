@@ -315,6 +315,8 @@
         </select></div>
       </div>
       <label class="inline" style="margin-top:8px"><input type="checkbox" id="obTradedDays"> seulement les jours où l'obligation a été échangée</label>
+      <label class="inline" style="margin-top:4px"><input type="checkbox" id="obFullSpan"> seulement les obligations cotées sur toute la période choisie (panel sans trou)</label>
+      <label class="inline" style="margin-top:4px"><input type="checkbox" id="obBalanced"> panel cylindré : toutes les périodes pour chaque obligation (vide et <code>cotee</code> = 0 quand elle n'était pas cotée)</label>
       <div class="row" style="margin-top:12px">
         <button class="btn" id="obShow">📈 Afficher</button>
         <button class="btn" id="obXlsx">⬇️ Excel</button>
@@ -444,6 +446,10 @@ GROUP BY ticker, mois ORDER BY ticker, mois</textarea>
           coupons à la périodicité du bulletin, remboursements au montant observé dans l'historique (ou, s'il n'y en a pas encore eu, en parts
           égales à partir de 1 an après l'émission pour les AC et 3 ans pour les ACD). Les obligations à taux variable n'en ont pas. Attention :
           sur un cours de référence figé depuis longtemps, ce rendement peut être très bas ou négatif.</p>
+        <p><b>Cases vides</b> : une obligation n'a pas de ligne avant sa première cotation ni après son remboursement (panel non cylindré).
+          Coche « panel cylindré » pour avoir toutes les périodes pour chaque obligation (colonne <code>cotee</code> = 0 quand elle n'était pas
+          cotée), ou « seulement les obligations cotées sur toute la période » pour un panel sans aucun vide. La case « encore cotées
+          aujourd'hui » (étape 1) écarte les obligations déjà remboursées : décoche-la pour étudier les années passées.</p>
         <p>Les obligations s'échangent peu : la plupart des jours, elles sont « NC » (non cotées). Le <b>cours de référence</b> est alors le
           dernier cours connu. Coche « seulement les jours où l'obligation a été échangée » pour ne garder que les vrais échanges.</p></details>
       <details><summary>📚 Classeur Excel : plusieurs panels dans un seul fichier</summary>
@@ -1472,10 +1478,34 @@ function compound(g) {
 }
 const OB_FREQ_LABELS = { day: "journalier", week: "hebdomadaire", month: "mensuel" };
 
+/** Garde les obligations présentes à la première et à la dernière période de la sélection (cotées sur toute la période). */
+function obKeepFullSpan(rows) {
+  const per = [...new Set(rows.map((r) => r.periode))].sort();
+  const first = new Set(rows.filter((r) => r.periode === per[0]).map((r) => r.symbole));
+  const last = new Set(rows.filter((r) => r.periode === per.at(-1)).map((r) => r.symbole));
+  return rows.filter((r) => first.has(r.symbole) && last.has(r.symbole));
+}
+/** Panel cylindré : ajoute une ligne vide (cotee = 0) pour chaque période où une obligation n'apparaît pas. */
+function obBalance(rows) {
+  const per = [...new Set(rows.map((r) => r.periode))].sort();
+  const lastDate = new Map(rows.map((r) => [r.periode, r.date]));
+  rows.forEach((r) => { if (r.date > lastDate.get(r.periode)) lastDate.set(r.periode, r.date); });
+  const have = new Set(rows.map((r) => r.symbole + "|" + r.periode));
+  const titles = new Map(rows.map((r) => [r.symbole, r.titre]));
+  const out = rows.map((r) => ({ ...r, cotee: 1 }));
+  for (const sym of titles.keys()) for (const p of per) {
+    if (!have.has(sym + "|" + p)) out.push({ symbole: sym, titre: titles.get(sym), periode: p, date: lastDate.get(p), jours_echange: 0, jours_seance: 0, cotee: 0 });
+  }
+  return out;
+}
+
 async function obBuild() {
   const freq = $("obFreq").value;
-  const rows = obAggregate(obWithYields(obWithReturns(await obRows())), freq);
-  if (!rows.length) throw new Error("Aucune donnée pour ces obligations sur cette période.");
+  let rows = obAggregate(obWithYields(obWithReturns(await obRows())), freq);
+  if ($("obFullSpan").checked) rows = obKeepFullSpan(rows);
+  if (!rows.length) throw new Error("Aucune donnée pour ces obligations sur cette période" + ($("obFullSpan").checked ? " (aucune n'est cotée sur toute la période : raccourcis la période ou décoche l'option)." : "."));
+  const balanced = $("obBalanced").checked;
+  if (balanced) rows = obBalance(rows);
   const v = $("obVar").value, fmt = $("obFormat").value, label = OB_VAR_LABELS[v];
   const syms = [...new Set(rows.map((r) => r.symbole))].sort();
   const dates = rows.map((r) => r.date).sort();
@@ -1490,11 +1520,11 @@ async function obBuild() {
       ...Object.fromEntries(OB_COLS.slice(2).map((c) => [c, r[c]])), ...(freq === "day" ? {} : { jours_echange: r.jours_echange, jours_seance: r.jours_seance }),
       coupon_verse: r.coupon_verse, capital_rembourse: r.capital_rembourse,
       rendement_total_pct: r.rendement_total, rendement_total_log: r.rendement_log, variation_cours_pct: r.variation_cours,
-      rendement_actuariel_pct: r.rendement_actuariel, maturite_residuelle: r.maturite_residuelle }));
+      rendement_actuariel_pct: r.rendement_actuariel, maturite_residuelle: r.maturite_residuelle, ...(balanced ? { cotee: r.cotee } : {}) }));
     style = { rowKey: "symbole" };
   } else if (fmt === "long") {
-    data = [...rows].sort(bySymDate).map((r) => ({ symbole: r.symbole, titre: r.titre, ...timeCols(r), [label.replace(/ /g, "_")]: r[v],
-      ...(freq === "day" ? { echange: r.jours_echange } : { jours_echange: r.jours_echange }) }));
+    data = [...rows].sort(bySymDate).map((r) => ({ symbole: r.symbole, titre: r.titre, ...timeCols(r), [label.replace(/ /g, "_")]: r[v] ?? null,
+      ...(freq === "day" ? { echange: r.jours_echange } : { jours_echange: r.jours_echange }), ...(balanced ? { cotee: r.cotee } : {}) }));
     style = { rowKey: "symbole" };
   } else {
     const col = freq === "day" ? "date" : "periode";
@@ -1552,6 +1582,8 @@ $("obXlsx").onclick = async () => {
       { colonne: "rendement_actuariel", description: "taux annuel qui égalise (cours de référence + coupon couru) et la valeur actuelle des coupons et remboursements futurs ; hebdomadaire / mensuel : valeur de la dernière séance" },
       { colonne: "échéancier utilisé", description: "taux et année d'échéance du nom de l'obligation (brvm.org) ; coupons à la périodicité du bulletin à partir du prochain coupon annoncé ; IF : remboursement à l'échéance ; AC / ACD : montant de remboursement observé dans l'historique à chaque échéance, ou, s'il n'y en a pas encore eu, parts égales à partir de l'année d'émission + 1 (AC) ou + 3 (ACD) ; coupons bruts ; vide pour les obligations à taux variable" },
       { colonne: "maturite_residuelle", description: "années jusqu'au dernier remboursement prévu" },
+      { colonne: "cotee", description: "panel cylindré : 1 si l'obligation était cotée sur la période, 0 sinon (pas encore émise ou déjà remboursée) ; les autres colonnes sont alors vides" },
+      { colonne: "vides", description: "sans panel cylindré, une obligation n'a pas de ligne avant sa première cotation ni après son remboursement (panel non cylindré) ; un cours de référence vide signifie que le bulletin n'en donne pas (obligation jamais échangée)" },
       { colonne: "prudence", description: "les jours sans échange, le cours de référence peut rester figé longtemps (ex. 11 100 pour un nominal de 10 000 à quelques mois de l'échéance) : le rendement actuariel calculé sur ce cours peut alors être très bas ou négatif sans refléter le marché ; filtre sur les jours d'échange pour une analyse fine" },
       { colonne: "variation_cours", description: "variation du cours de référence seul, en % (sans coupon ni remboursement)" },
       { colonne: "attention", description: "la première ligne de chaque obligation est vide (pas de séance précédente dans la sélection) ; le coupon est net d'impôt ; un cours de référence sans échange reste figé, le rendement de ces jours vient surtout du coupon couru" },
