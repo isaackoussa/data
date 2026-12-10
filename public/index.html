@@ -297,6 +297,8 @@
           <option value="valeur">Valeur échangée (FCFA)</option>
           <option value="coupon_couru">Coupon couru</option>
           <option value="nominal">Valeur nominale restante</option>
+          <option value="rendement_actuariel">Rendement actuariel (%)</option>
+          <option value="maturite_residuelle">Maturité résiduelle (années)</option>
           <option value="rendement_total">Rendement total (%) : cours + coupons + remboursements</option>
           <option value="rendement_log">Rendement total logarithmique</option>
           <option value="variation_cours">Variation du cours seul (%)</option>
@@ -437,6 +439,11 @@ GROUP BY ticker, mois ORDER BY ticker, mois</textarea>
           couru de la séance précédente) − 1. Il compte donc ce que rapporte vraiment l'obligation, pas seulement la variation du cours
           (aussi disponible seule). En hebdomadaire et mensuel, les rendements quotidiens sont composés sur la période. Les coupons sont nets
           d'impôt, tels qu'annoncés dans le bulletin.</p>
+        <p><b>Rendement actuariel</b> : le taux annuel qui égalise le prix (cours de référence + coupon couru) et la valeur actuelle des
+          coupons et remboursements futurs. L'échéancier est reconstitué automatiquement : taux et année d'échéance du nom de l'obligation,
+          coupons à la périodicité du bulletin, remboursements au montant observé dans l'historique (ou, s'il n'y en a pas encore eu, en parts
+          égales à partir de 1 an après l'émission pour les AC et 3 ans pour les ACD). Les obligations à taux variable n'en ont pas. Attention :
+          sur un cours de référence figé depuis longtemps, ce rendement peut être très bas ou négatif.</p>
         <p>Les obligations s'échangent peu : la plupart des jours, elles sont « NC » (non cotées). Le <b>cours de référence</b> est alors le
           dernier cours connu. Coche « seulement les jours où l'obligation a été échangée » pour ne garder que les vrais échanges.</p></details>
       <details><summary>📚 Classeur Excel : plusieurs panels dans un seul fichier</summary>
@@ -1239,7 +1246,8 @@ const OB_DIR = "data/obligations/";
 let OB_INDEX = null, OB_COLS = [], obReady = false;
 const obYears = new Map();            // année -> lignes
 const obSel = new Set();
-const OB_VAR_LABELS = { rendement_total: "rendement total pct", rendement_log: "rendement total log", variation_cours: "variation cours pct",
+const OB_VAR_LABELS = { rendement_actuariel: "rendement actuariel pct", maturite_residuelle: "maturite residuelle annees",
+                        rendement_total: "rendement total pct", rendement_log: "rendement total log", variation_cours: "variation cours pct",
                         cours_reference: "cours de reference", cours: "cours du jour", volume: "volume", valeur: "valeur echangee",
                         coupon_couru: "coupon couru", nominal: "valeur nominale" };
 const OB_STATUT = { T: "échangée", NC: "non cotée (pas d'échange)", SP: "suspendue" };
@@ -1365,6 +1373,72 @@ function obWithReturns(rows) {
   });
 }
 
+// ---------- rendement actuariel ----------
+const OB_FREQ_N = { A: 1, S: 2, T: 4, M: 12 };
+const obAddMonths = (iso, n) => {
+  const [y, m, d] = iso.split("-").map(Number);
+  const t = new Date(Date.UTC(y, m - 1 + n, 1));
+  const last = new Date(Date.UTC(t.getUTCFullYear(), t.getUTCMonth() + 1, 0)).getUTCDate();
+  t.setUTCDate(Math.min(d, last));
+  return t.toISOString().slice(0, 10);
+};
+const obYearFrac = (a, b) => (Date.parse(b) - Date.parse(a)) / (365 * 864e5);
+
+/**
+ * Échéancier futur d'une obligation vu à la date de la ligne (FCFA par titre) : [{ date, coupon, capital }].
+ * Dates : prochain coupon du bulletin, puis tous les 12/périodicité mois jusqu'à l'année d'échéance du titre.
+ * Coupon = taux du titre / périodicité × nominal restant. Remboursements : IF = tout à l'échéance ; AC / ACD = montant
+ * observé dans l'historique à chaque échéance à partir du premier remboursement observé ; sans remboursement encore
+ * observé, parts égales à partir de l'année d'émission + 1 (AC) ou + 3 (ACD), la règle la plus fréquente à la BRVM.
+ */
+function obSchedule(r, info) {
+  if (!info || !info.taux || info.taux_variable || !info.annee_echeance || !r.prochaine_echeance || !(r.nominal > 0)) return null;
+  const freq = OB_FREQ_N[r.periodicite] || 1, step = 12 / freq;
+  let d = r.prochaine_echeance;
+  for (let k = 0; d <= r.date && k < 100; k++) d = obAddMonths(d, step);
+  const dates = [];
+  for (let k = 0; +d.slice(0, 4) <= info.annee_echeance && k < 400; k++) { dates.push(d); d = obAddMonths(d, step); }
+  // obligation encore en vie alors que l'année d'échéance du titre est passée : le prochain coupon est le dernier paiement
+  if (!dates.length) dates.push(d);
+  const amortizing = r.amortissement && r.amortissement !== "IF";
+  let start = null, K = null;
+  if (amortizing) {
+    if (info.debut_amortissement) start = info.debut_amortissement;
+    else start = String((info.annee_emission || +dates[0].slice(0, 4)) + (r.amortissement === "AC" ? 1 : 3)) + "-01-01";
+    const due = dates.filter((x) => x >= start || r.nominal < (info.nominal_initial || r.nominal));
+    K = info.montant_amortissement || (due.length ? r.nominal / due.length : null);
+  }
+  let out = r.nominal;
+  return dates.map((x, i) => {
+    const coupon = (info.taux / 100 / freq) * out;
+    let capital = 0;
+    if (i === dates.length - 1) capital = out;
+    else if (amortizing && K && (x >= start || r.nominal < (info.nominal_initial || r.nominal))) capital = Math.min(K, out);
+    out -= capital;
+    return { date: x, coupon, capital };
+  }).filter((f) => f.coupon > 0 || f.capital > 0);
+}
+
+/** Rendement actuariel (%) : taux annuel qui égalise cours de référence + coupon couru et la valeur actuelle des flux futurs. */
+function obYield(r, flows) {
+  if (!flows || !flows.length || !(r.cours_reference > 0)) return null;
+  const price = r.cours_reference + (r.coupon_couru || 0);
+  const f = flows.map((x) => ({ t: Math.max(obYearFrac(r.date, x.date), 0), cf: x.coupon + x.capital }));
+  const pv = (y) => f.reduce((s, x) => s + x.cf / Math.pow(1 + y, x.t), 0);
+  let lo = -0.5, hi = 2;
+  if ((pv(lo) - price) * (pv(hi) - price) > 0) return null;
+  for (let i = 0; i < 80; i++) { const mid = (lo + hi) / 2; if (pv(mid) > price) lo = mid; else hi = mid; }
+  return ((lo + hi) / 2) * 100;
+}
+
+/** Ajoute rendement actuariel et maturité résiduelle (années jusqu'au dernier remboursement) à chaque ligne. */
+function obWithYields(rows) {
+  return rows.map((r) => {
+    const flows = obSchedule(r, OB_INDEX.obligations[r.symbole]);
+    return { ...r, rendement_actuariel: obYield(r, flows), maturite_residuelle: flows && flows.length ? obYearFrac(r.date, flows.at(-1).date) : null };
+  });
+}
+
 function obAggregate(rows, freq) {
   if (freq === "day") return rows.map((r) => ({ ...r, periode: r.date, jours_echange: r.statut === "T" ? 1 : 0, jours_seance: 1 }));
   const key = (d) => (freq === "week" ? isoWeek(d) : d.slice(0, 7));
@@ -1400,7 +1474,7 @@ const OB_FREQ_LABELS = { day: "journalier", week: "hebdomadaire", month: "mensue
 
 async function obBuild() {
   const freq = $("obFreq").value;
-  const rows = obAggregate(obWithReturns(await obRows()), freq);
+  const rows = obAggregate(obWithYields(obWithReturns(await obRows())), freq);
   if (!rows.length) throw new Error("Aucune donnée pour ces obligations sur cette période.");
   const v = $("obVar").value, fmt = $("obFormat").value, label = OB_VAR_LABELS[v];
   const syms = [...new Set(rows.map((r) => r.symbole))].sort();
@@ -1415,7 +1489,8 @@ async function obBuild() {
     data = [...rows].sort(bySymDate).map((r) => ({ symbole: r.symbole, titre: r.titre, ...timeCols(r),
       ...Object.fromEntries(OB_COLS.slice(2).map((c) => [c, r[c]])), ...(freq === "day" ? {} : { jours_echange: r.jours_echange, jours_seance: r.jours_seance }),
       coupon_verse: r.coupon_verse, capital_rembourse: r.capital_rembourse,
-      rendement_total_pct: r.rendement_total, rendement_total_log: r.rendement_log, variation_cours_pct: r.variation_cours }));
+      rendement_total_pct: r.rendement_total, rendement_total_log: r.rendement_log, variation_cours_pct: r.variation_cours,
+      rendement_actuariel_pct: r.rendement_actuariel, maturite_residuelle: r.maturite_residuelle }));
     style = { rowKey: "symbole" };
   } else if (fmt === "long") {
     data = [...rows].sort(bySymDate).map((r) => ({ symbole: r.symbole, titre: r.titre, ...timeCols(r), [label.replace(/ /g, "_")]: r[v],
@@ -1474,6 +1549,10 @@ $("obXlsx").onclick = async () => {
       { colonne: "marque", description: "repère du bulletin : * = paiement du coupon ce jour, # = coupon couru ex-coupon" },
       { colonne: "rendement_total", description: "(cours de référence + coupon couru + coupon versé + capital remboursé) / (cours de référence + coupon couru de la séance précédente) − 1, en % ; coupon versé = coupon net annoncé la veille quand le coupon couru retombe ; capital remboursé = baisse de la valeur nominale restante ; hebdomadaire / mensuel : composition des rendements quotidiens" },
       { colonne: "rendement_total_log", description: "ln(1 + rendement total)" },
+      { colonne: "rendement_actuariel", description: "taux annuel qui égalise (cours de référence + coupon couru) et la valeur actuelle des coupons et remboursements futurs ; hebdomadaire / mensuel : valeur de la dernière séance" },
+      { colonne: "échéancier utilisé", description: "taux et année d'échéance du nom de l'obligation (brvm.org) ; coupons à la périodicité du bulletin à partir du prochain coupon annoncé ; IF : remboursement à l'échéance ; AC / ACD : montant de remboursement observé dans l'historique à chaque échéance, ou, s'il n'y en a pas encore eu, parts égales à partir de l'année d'émission + 1 (AC) ou + 3 (ACD) ; coupons bruts ; vide pour les obligations à taux variable" },
+      { colonne: "maturite_residuelle", description: "années jusqu'au dernier remboursement prévu" },
+      { colonne: "prudence", description: "les jours sans échange, le cours de référence peut rester figé longtemps (ex. 11 100 pour un nominal de 10 000 à quelques mois de l'échéance) : le rendement actuariel calculé sur ce cours peut alors être très bas ou négatif sans refléter le marché ; filtre sur les jours d'échange pour une analyse fine" },
       { colonne: "variation_cours", description: "variation du cours de référence seul, en % (sans coupon ni remboursement)" },
       { colonne: "attention", description: "la première ligne de chaque obligation est vide (pas de séance précédente dans la sélection) ; le coupon est net d'impôt ; un cours de référence sans échange reste figé, le rendement de ces jours vient surtout du coupon couru" },
       { colonne: "source", description: "Bulletins Officiels de la Cote de la BRVM (brvm.org)" },

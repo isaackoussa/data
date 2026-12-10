@@ -421,6 +421,56 @@ def update(start, end, data_dir, workers=4, verbose=True, retry=False):
     return added
 
 
+SITE_BONDS = "https://www.brvm.org/fr/cours-obligations/0"
+
+
+def site_bonds():
+    """Noms complets et dates d'émission des obligations, d'après la page « cours des obligations » de brvm.org
+    (les titres du bulletin sont parfois tronqués : « TRESOR PUBLIC DU NIGER 6,30% 2 »). {} si la page est inaccessible."""
+    import html as _html
+    raw = http_get(SITE_BONDS, tries=2)
+    if not raw:
+        return {}
+    page = raw.decode("utf-8", "replace")
+    out = {}
+    for tr in re.findall(r"<tr[\s\S]*?</tr>", page):
+        cells = [" ".join(_html.unescape(re.sub(r"<[^>]+>", " ", c)).split()) for c in re.findall(r"<td[\s\S]*?</td>", tr)]
+        if len(cells) >= 3 and re.match(r"^[A-Z0-9]+\.[A-Z0-9]+$", cells[0]):
+            m = re.match(r"^(\d{2})/(\d{2})/(\d{4})$", cells[2])
+            out[cells[0]] = {"nom": cells[1], "date_emission": f"{m.group(3)}-{m.group(2)}-{m.group(1)}" if m else None}
+    return out
+
+
+TERMS = re.compile(r"(\d+(?:[.,]\d+)?)\s*%.*?((?:19|20)\d{2})\s*[-–]\s*((?:19|20)?\d{2})(?!\d)")
+
+
+def bond_terms(info, rows):
+    """Caractéristiques utiles au calcul du rendement actuariel, déduites du titre et de l'historique :
+    taux (%), années d'émission et d'échéance, nominal initial, date et montant des remboursements observés."""
+    name = info.get("nom_complet") or info.get("titre") or ""
+    m = TERMS.search(name) or TERMS.search(info.get("titre") or "")
+    terms = {}
+    if m:
+        fin = m.group(3)
+        terms.update(taux=float(m.group(1).replace(",", ".")), annee_emission=int(m.group(2)),
+                     annee_echeance=int(fin) if len(fin) == 4 else 2000 + int(fin))
+    else:
+        t = re.search(r"(\d+(?:[.,]\d+)?)\s*%", name)
+        if t:
+            terms["taux"] = float(t.group(1).replace(",", "."))
+    if "TAUX DE BASE" in name.upper() or "TX DE BASE" in name.upper():
+        terms["taux_variable"] = True
+    noms = [(r[0], r[COLUMNS.index("nominal")]) for r in rows if r[COLUMNS.index("nominal")]]
+    if noms:
+        terms["nominal_initial"] = max(n for _, n in noms)
+        drops = [(noms[k][0], noms[k - 1][1] - noms[k][1]) for k in range(1, len(noms)) if noms[k][1] < noms[k - 1][1]]
+        if drops:
+            terms["debut_amortissement"] = drops[0][0]
+            amounts = [a for _, a in drops]
+            terms["montant_amortissement"] = max(set(amounts), key=amounts.count)  # montant le plus fréquent
+    return terms
+
+
 def _flush(index, years, data_dir):
     for y, obj in years.items():
         obj["rows"].sort(key=lambda r: (r[0], r[1]))
@@ -438,10 +488,30 @@ def _flush(index, years, data_dir):
         for r in obj["rows"]:
             if r[STATUT] == "T":
                 counts[r[1]] = counts.get(r[1], 0) + 1
+    by_bond = {}
+    for y in sorted(years):
+        for r in years[y]["rows"]:
+            by_bond.setdefault(r[1], []).append(r)
     for s, info in index["obligations"].items():
         info["echanges"] = counts.get(s, 0)
+        info.update(bond_terms(info, sorted(by_bond.get(s, []))))
     index["mise_a_jour"] = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
     save_json(os.path.join(data_dir, "index.json"), index)
+
+
+def refresh_names(data_dir):
+    """Complète l'index avec les noms complets et dates d'émission du site, puis recalcule les caractéristiques."""
+    index = load_json(os.path.join(data_dir, "index.json"), None)
+    if not index:
+        return 0
+    site = site_bonds()
+    for sym, info in index["obligations"].items():
+        if sym in site:
+            info["nom_complet"] = site[sym]["nom"]
+            if site[sym]["date_emission"]:
+                info["date_emission"] = site[sym]["date_emission"]
+    _flush(index, {}, data_dir)
+    return len(site)
 
 
 def main():
@@ -472,6 +542,7 @@ def main():
     end = dt.date.fromisoformat(args.end) if args.end else dt.date.today()
     n = update(start, end, args.data, retry=args.reessayer)
     print(f"{n} séance(s) ajoutée(s)")
+    print(f"{refresh_names(args.data)} obligation(s) lue(s) sur la page des cours de brvm.org (noms complets, dates d'émission)")
 
 
 if __name__ == "__main__":
