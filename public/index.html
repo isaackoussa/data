@@ -538,6 +538,9 @@ async function api(path, opts = {}, retry = true) {
     return api(path, opts, false);
   }
   const data = await resp.json().catch(() => ({}));
+  if (!resp.ok && resp.status === 404 && !location.hostname.endsWith("netlify.app")) {
+    throw new Error("cette partie a besoin des fonctions du site Netlify : elle n'est pas disponible sur la copie de secours (l'onglet Obligations BRVM et le guide fonctionnent)");
+  }
   if (!resp.ok) throw new Error(data.error || `erreur ${resp.status}`);
   return data;
 }
@@ -1239,7 +1242,11 @@ $("wbXlsx").onclick = () => {
 };
 
 // ---------- Obligations BRVM (données des Bulletins Officiels de la Cote, mises à jour chaque soir) ----------
-const OB_DIR = "data/obligations/";
+// Les données sont lues soit dans la copie publiée avec le site, soit directement dans le dépôt GitHub, où la tâche
+// du soir enregistre chaque bulletin : on prend la plus récente, pour que l'app soit à jour même sans redéploiement.
+const OB_LOCAL = "data/obligations/";
+const OB_GITHUB = "https://raw.githubusercontent.com/isaackoussa/data/claude/dreamy-goodall-6p56hr/public/data/obligations/";
+let OB_DIR = OB_LOCAL, OB_SOURCE = "site";
 let OB_INDEX = null, OB_COLS = [], obReady = false;
 const obYears = new Map();            // année -> lignes
 const obSel = new Set();
@@ -1275,15 +1282,20 @@ async function obInit() {
   if (obReady) return;
   obReady = true;
   try {
-    const r = await fetch(OB_DIR + "index.json", { cache: "no-cache" });
-    if (!r.ok) throw new Error("données indisponibles (" + r.status + ")");
-    OB_INDEX = await r.json();
+    const get = async (dir) => { const r = await fetch(dir + "index.json", { cache: "no-cache" }); if (!r.ok) throw new Error(r.status); return r.json(); };
+    const [loc, gh] = await Promise.allSettled([get(OB_LOCAL), get(OB_GITHUB)]);
+    const lastOf = (x) => (x.status === "fulfilled" ? x.value.seances?.at(-1) || "" : "");
+    if (lastOf(gh) > lastOf(loc)) { OB_INDEX = gh.value; OB_DIR = OB_GITHUB; OB_SOURCE = "github"; }
+    else if (loc.status === "fulfilled") OB_INDEX = loc.value;
+    else if (gh.status === "fulfilled") { OB_INDEX = gh.value; OB_DIR = OB_GITHUB; OB_SOURCE = "github"; }
+    else throw new Error("données indisponibles");
   } catch (e) { obReady = false; return ($("obInfo").innerHTML = `<span class="err">❌ ${esc(e.message)}</span>`); }
   OB_COLS = OB_INDEX.columns;
   const seances = OB_INDEX.seances, last = seances.at(-1);
   const n = Object.keys(OB_INDEX.obligations).length;
   $("obInfo").innerHTML = `Source : <b>Bulletins Officiels de la Cote</b> de la BRVM, lus automatiquement chaque soir de semaine.
-    <b>${n}</b> obligations, <b>${seances.length}</b> séances du ${seances[0]} au <b>${last}</b> (mise à jour : ${esc(OB_INDEX.mise_a_jour || "")}).`;
+    <b>${n}</b> obligations, <b>${seances.length}</b> séances du ${seances[0]} au <b>${last}</b> (mise à jour : ${esc(OB_INDEX.mise_a_jour || "")}).
+    ${OB_SOURCE === "github" ? "<br>Données lues directement dans le dépôt GitHub, plus récentes que la copie publiée avec le site." : ""}`;
   // années où il manque bien plus de bulletins que les seuls jours fériés (~15 par an)
   const miss = {};
   [...OB_INDEX.sans_bulletin, ...(OB_INDEX.bulletins_illisibles || [])].forEach((d) => (miss[d.slice(0, 4)] = (miss[d.slice(0, 4)] || 0) + 1));
