@@ -4,7 +4,12 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Ma base de données</title>
-<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>📈</text></svg>">
+<link rel="icon" href="icons/icon.svg" type="image/svg+xml">
+<link rel="icon" href="icons/favicon-32.png" sizes="32x32" type="image/png">
+<link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
+<link rel="manifest" href="manifest.webmanifest">
+<meta name="theme-color" content="#1e40af">
+<meta name="apple-mobile-web-app-title" content="Base boursière">
 <style>
   :root {
     --bg: #f7f8fa; --card: #ffffff; --text: #1a1d23; --muted: #6b7280; --border: #e3e6eb;
@@ -21,6 +26,8 @@
          font: 15px/1.5 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
   main { max-width: 1200px; margin: 0 auto; padding: 24px 16px 64px; }
   h1 { font-size: 1.6rem; margin: 0 0 16px; }
+  .app-title { display: flex; align-items: center; gap: 10px; }
+  .app-title img { flex: none; border-radius: 8px; }
   h2 { font-size: 1.1rem; margin: 24px 0 8px; }
   .tabs { display: flex; gap: 4px; border-bottom: 1px solid var(--border); margin-bottom: 20px; overflow-x: auto; }
   .tabs button { background: none; border: none; color: var(--muted); padding: 10px 14px; font: inherit;
@@ -96,7 +103,7 @@
 </head>
 <body>
 <main>
-  <h1>📈 Ma base de données économiques et boursières</h1>
+  <h1 class="app-title"><img src="icons/icon.svg" alt="" width="34" height="34"> Ma base de données économiques et boursières</h1>
   <div id="welcome" class="welcome" hidden>
     <span>👋 Première visite ? Le <a href="#" data-goto="guide">guide</a> explique tout en 5 minutes.</span>
     <button class="linkbtn" id="welcomeClose" aria-label="Fermer">✕</button>
